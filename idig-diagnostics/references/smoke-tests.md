@@ -108,18 +108,19 @@ a new session with a new ID.
    (`notifications/initialized`, `tools/list`, `tools/call`).
 
 3. **`tools/list` → confirm the tool set.**
-   Confirm the expected count, and capture the real gateway-assigned
-   names (see `idig-architecture.md`) — every subsequent `tools/call`
-   must use these, not the source `operationId`.
+   Confirm the expected count, and use the names it returns for every
+   subsequent `tools/call`. On 12.1.1.4 these are the source names
+   (`listTasks`); earlier versions returned renamed `listtasks-<hash>`
+   names (see `idig-architecture.md`).
 
    For any GET-mapped tool whose `inputSchema` includes query-type
    arguments (`x-parameter-location: query` — filters, pagination, sort
    order, etc.), don't stop at confirming the call succeeds: make one
    call with a filter/pagination argument set and one without, and
    confirm the **results actually differ**. A call that "succeeds" with
-   query arguments present isn't proof they had any effect — see
-   `routing-and-jsonata.md`'s `$pathAndQuery()` section and the matching
-   entry in `troubleshooting-signatures.md` for a case where they don't.
+   query arguments present isn't proof they had any effect. Query
+   arguments were ignored on earlier versions and are passed through on
+   12.1.1.4 — see the matching entry in `troubleshooting-signatures.md`.
 
 4. **Per scope/permission tier: one allowed call, one denied call.**
    For each distinct tier configured (e.g. read-only vs. read-write), get
@@ -139,8 +140,9 @@ a new session with a new ID.
    realm to get a genuinely wrong-audience token for this test.
 
 6. **Rate limiting — only if the user actually asked to verify it.**
-   Skip this by default. `rest-to-mcp-generator` gives every MCP project a
-   `Quota` (default `maxRequest: 1000` / `1m`) whether or not anyone asked
+   Skip this by default. `RestToMCPGenerator` gives every MCP project a
+   `Quota` (default `maxRequest: 1000` / `1m`, attached to the generated
+   `Plan`) whether or not anyone asked
    for rate-limit behavior — its mere presence is not a signal that
    verifying it is in scope. Run this check only when the user explicitly
    asks to test/verify rate limiting, or when they deliberately set a
@@ -156,6 +158,33 @@ a new session with a new ID.
    per-subscriber `RateLimit`, remember they're independent, stacked
    limits — whichever is hit first wins, so size your test run past
    whichever threshold you're actually trying to verify.
+
+## LLM proxy checklist (apiRouter mode)
+
+Plain HTTP, not MCP: callers send `X-IBM-Client-Id` / `X-IBM-Client-Secret`
+(subscription) and the body of the provider's API (`/chat/completions` for
+OpenAI-compatible providers, `/v1/messages` for native Anthropic). Here a
+rejection is a real HTTP status, unlike MCP.
+
+1. **No credentials → `401`. Unconfigured model → `400 llmRouter: model '<id>' is
+   not a configured model`.**
+2. **One real call per configured model.** Don't stop at one model: on native
+   Anthropic, models offered by the catalogue can still get `400 Unsupported model`
+   (see `troubleshooting-signatures.md`). Use a small `max_tokens`, and a
+   non-reasoning model for echo tests.
+3. **Streaming**, if the router has `streaming: true`: send `"stream": true` and
+   check that `Content-Type` is `text/event-stream` and that several events arrive.
+   A single JSON body means streaming was silently downgraded.
+4. **`ResponseCache`**, if present: send the same unique prompt twice to the
+   *same* model (second call: same `id`, much faster), then once to a *different*
+   model. If the answer comes back with the first model's `id`/`model`, the cache
+   is mixing models.
+5. **`PIIRedaction`**, if present: ask the model to repeat the prompt verbatim,
+   with one sample per rule (and one per country format for phones). Check for
+   `[REDACTED:<rule>]` markers, and for false positives on harmless 10-digit numbers.
+6. **Token quota**, only if asked: the plan quota is **global to the plan**. Test
+   it with two subscriptions to see that one exhausts it for both. The 429 body is
+   plain text with `retry-after`.
 
 ## After testing: clean up test data
 

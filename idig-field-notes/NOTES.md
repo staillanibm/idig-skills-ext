@@ -7,11 +7,33 @@ structure — read whatever section is relevant to the task at hand.
 None of this reproduces IBM's own skill text; it only records what isn't
 in it.
 
+> **Revalidation status — 2026-12-24.** Environment: IDIG 12.1.1.4 (console),
+> NanoGatewayCluster 12.1.1.5, `apic` (`@apistudio/apim-cli`) 12.1.23,
+> Interact Gateway MCP server 0.0.1, Flow Pilot package for 12.1.1.4.
+> Tested end to end: Pattern 1 (subscription-secured MCP server with backend
+> Basic auth); LLM proxies on OpenRouter (`custom`) and native Anthropic, with
+> `ResponseCache`, `PIIRedaction` and the plan `TokenLimit`; partners with
+> Keycloak JWT; native `TokenExchange` on an MCP server (Pattern 3b). Markers used below:
+> - ✅ **re-verified** on that environment;
+> - ⚠️ **changed** — the note was true on an earlier version, the current
+>   behavior is described next to it;
+> - ❔ **not re-verified** — kept as is, test before relying on it.
+>
+> The Flow Pilot package for 12.1.1.4 no longer ships `publish-project`,
+> `rest-to-mcp-generator`, `llm-provider-generator` or `test-generator`.
+> Generation, publishing and subscription go through the Interact Gateway
+> MCP server tools (`RestToMCPGenerator`, `PublishProject`,
+> `CreateSubscriptionForPublishedAsset`, `LLMProviderGenerator`,
+> `LLMProxyGenerator`, …) and `interact-gateway-cli`.
+
 ---
 
 ## `apic` CLI
 
-**Multiple `apic` binaries can shadow each other on PATH.** A machine can
+⚠️ **`apic` 12.1.23 cannot lint or build 12.1.1.4 LLM proxy projects** — see
+"LLM provider configuration"; publish those with `interact-gateway-cli`.
+
+✅ **Multiple `apic` binaries can shadow each other on PATH.** A machine can
 have more than one `apic` binary installed — e.g. a legacy "APIConnect
 toolkit client" alongside the current `apim-cli`, resolved by PATH order.
 When that happens, running the official remediation install
@@ -36,8 +58,10 @@ npm root -g
 - If `npm root -g` confirms `apim-cli` is present but `which apic` still
   points somewhere else, that confirms the shadowing diagnosis.
 
-**`metadata.domain: mcp` triggers a lint false-positive.** `apic lint`
-currently enforces `metadata.domain` as one of `api`/`ai-platform` and
+⚠️ **`metadata.domain: mcp` no longer triggers a lint error on `apic`
+12.1.23** — `mcp` is in the schema enum and a project using it lints
+cleanly. On earlier `apic` versions: `apic lint`
+enforced `metadata.domain` as one of `api`/`ai-platform` and
 reports `domain: mcp` as an **Error**, even though `mcp` is a valid,
 gateway-accepted value in practice for MCP-related kind files (confirmed:
 a project using `domain: mcp` on several assets built and published
@@ -51,6 +75,20 @@ before build, unchanged.
 ---
 
 ## TLS Client Profile
+
+⚠️ **On 12.1.1.4 the failure moves from publish time to runtime.** The
+sample profile `sample-tls-client-profile:1.0.0` published fine but its
+`TlsClientProfile` CR had no CA (`secret` / `serverAuth.caSourceRefs`)
+and `insecureSkipVerify: false`: every MCP server referencing it
+crash-looped at startup (`no CA bundle at '.../ca.crt'`). There is no
+implicit fallback to system CAs, and removing `tlsClientProfile` is not a
+workaround — the call then fails with `HTTPS request without TLS
+configuration`. Before the first publish on an environment, check that the
+profile you reference has a CA (`oc get tlscp <cr-name> -o
+jsonpath='{.spec}'`) and flag it as unverified otherwise. Fix and
+caveats: `idig-diagnostics/references/troubleshooting-signatures.md`.
+
+On earlier versions:
 
 A TLS Client Profile reference (`tlsClientProfile`) is safe to default
 silently, the same way `timeout`/`version`/`urlType` are — but unlike
@@ -83,7 +121,182 @@ it each time.
 
 ## LLM provider configuration
 
-**`providerUrl` must not include the version path segment.** Set it to
+⚠️ **The LLM model changed substantially on 12.1.1.4.** ✅ **Re-verified
+end to end on 2026-12-24** with an OpenRouter (`custom`) provider and a
+subscription-secured proxy for one model (no credentials → 401, wrong
+secret → 401, subscription → 200, unconfigured model → 400). Points not
+marked ✅ below come from IBM's 12.1.1.4 docs. The notes further down
+describe 12.1.1.3.
+
+**Working recipe (12.1.1.4):**
+1. LLM secret: a Kubernetes secret in the IDIG namespace with data key
+   `openAiApiKey` (for `custom`/OpenAI-compatible) and labels
+   `apic.ibm.com/secret-type: llm`, `apic.ibm.com/provider-type: custom`.
+   ✅ `ListLLMSecrets` sees it at once — a way to create it without the UI
+   or the interactive CLI prompt, and without the key ever being printed
+   (`oc create secret generic <name> --from-file=openAiApiKey=<file>`).
+2. Provider: ⚠️ **use `interact-gateway-cli`, not the MCP tools, for a
+   `custom` provider** (see below):
+   `interact-gateway-cli settings llm-providers add <name> -t custom -s <secret> -n <project> -m <model-id> -d <deployment> -u <url>`.
+   `interact-gateway-cli login -s <url> -u <user> < password-file` works
+   non-interactively.
+3. Project: `apic create <project>`, then `LLMProxyGenerator`
+   (`providerName`, `deployments[{deploymentName, selectedModels}]`,
+   `basePath`, `directory`). ✅ It generates `Authorize` (subscription)
+   too, so the proxy is subscription-secured out of the box.
+4. ⚠️ **Skip `apic lint`/`apic build`** (see below) and publish the folder:
+   `interact-gateway-cli manage-projects publish <project-dir>`.
+5. ✅ `CreateSubscriptionForPublishedAsset` with `llm_provider_name: <LLMProxy
+   metadata.name>` and `plan_name: <Plan asset name>`; the receipt holds
+   `client_id`/`client_secret`. Callers send `X-IBM-Client-Id` /
+   `X-IBM-Client-Secret` and `model: <model-group name>` (by default the
+   provider model ID).
+6. Wait for the entry layer before testing: a new host answers a bare
+   `404 Not Found` until `gw-idig-nanogw` has rolled its pods (~30 s) —
+   see `idig-diagnostics/references/rollout-health.md`.
+
+⚠️ **MCP server 0.0.1 bug — `ListLLMProviderTypeModels` and
+`LLMProviderGenerator` always fail for `platform: custom`** ("No models
+were found…" / "There was an error generating the LLM Provider
+documents"). The tools send the URL as `providerUrl`, the 12.1.1.4 broker
+wants `baseUrl` and answers `400 baseUrl is required for custom provider
+configs` — visible only in `oc logs deploy/idig-idig-broker`. Fixed-URL
+platforms (`openai`, `mistral`, …) are probably not affected (not
+tested). `interact-gateway-cli settings llm-providers types|add` sends
+the right field.
+
+⚠️ **`apic` 12.1.23 (latest on npm) predates the 12.1.1.4 LLM kinds:** lint
+rejects `LLMRouter` and `LLMProviderDeployments` (`Kind must be one of…`)
+and wants `LLMProxy.spec.providers`; `apic build` loops (`Infinite loop
+detected after 1000 iterations … LLMRouter`). The project is fine —
+publish it with `interact-gateway-cli`.
+
+✅ **Prices, timeouts and descriptions are declarative** in the project's
+`LLMProviderDeployments` (`deployments[].models[]`: `pricing.inputPerMillion`
+/ `outputPerMillion` in USD, `timeoutMs`, `description`, `capabilities`),
+even though the provider is a gateway setting. The CLI can only set the
+model list. Prices compile to `pricing.inputPer1k/outputPer1k` in the
+`API` assembly. `description` is not sent to the gateway. Every model must
+first be registered on the provider deployment
+(`llm-providers update <p> -d <dep> -s <secret> [-u <url>] -m "<id1>,<id2>"`):
+the `-m` list replaces the previous one.
+⚠️ `LLMProxyGenerator` writes `timeoutMs: 30000` for every model, too short
+for large reasoning models: raise it by hand (120–180 s for the strongest models).
+
+✅ **LLM secret without a prompt:** `interact-gateway-cli settings llm-secrets
+add <name> -p <type>` reads the key from stdin, so
+`printf '%s\n' "$KEY" | interact-gateway-cli settings llm-secrets add …` works
+non-interactively, and the key is never on the command line. The secret is
+labelled with the right provider type and stores the key under `openAiApiKey`.
+
+### Native Anthropic provider (`platform: anthropic`)
+
+✅ Verified 2026-12-24 (runtime 12.1.1.4.90).
+- **The MCP tools work for it**, unlike `custom`. `ListLLMProviderTypeModels`
+  returns the live Anthropic catalogue, prices included. `LLMProviderGenerator`
+  registers the provider, and `LLMProxyGenerator` generates the proxy.
+- **Exposed API: native Anthropic only.** `POST /v1/messages`, `GET /models`
+  and `/models/{model}` under `/<version>/<basePath>`. There is no
+  `/chat/completions`. The gateway adds `anthropic-version` and `x-api-key` itself.
+- ⚠️ **The runtime only accepts models from its own built-in registry.** Any
+  other model gets `400 API error for anthropic (status 400): Unsupported model:
+  <id>` before Anthropic is ever called. The catalogue (discovery, UI, MCP) is
+  live, but the registry is frozen at build time. On 12.1.1.4.90 it stops at
+  `claude-fable-5-1`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-mythos-5-1` and
+  `claude-haiku-4-5`. `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6` and
+  `claude-haiku-5-5` are offered by the catalogue but refused. **Always make one
+  real call per model before handing a proxy over.** There is no setting to
+  extend the registry. Untested workaround: a `custom` provider on Anthropic's
+  OpenAI-compatible endpoint `https://api.anthropic.com/v1`, which answers the
+  current models directly.
+- ⚠️ **Streaming is silently downgraded.** Even with `streaming: true` on the
+  router, a `"stream": true` request gets one complete JSON message, with no
+  `Content-Type` header and no SSE events. SDK clients that expect events will break.
+- ❔ The compiled router has no `pricing` for these models unless you add it in
+  `LLMProviderDeployments`, so cost tracking may see zero.
+
+### Reference (IBM 12.1.1.4 docs)
+
+**Chain of objects on 12.1.1.4:**
+1. **LLM secret** — a labelled Kubernetes secret holding the API key.
+   Created in the UI (Settings › LLM secrets), with
+   `interact-gateway-cli settings llm-secrets add <name> --provider <type>`
+   (always prompts for the key with hidden input; never takes it as an
+   option), or synchronised by External Secrets Operator. List them with the
+   `ListLLMSecrets` MCP tool.
+2. **LLM provider connection** — a gateway *setting*, not a Kind file.
+   `LLMProviderGenerator` registers it directly in the gateway
+   (`ListLLMProviderTypes`, `ListLLMProviderTypeModels`, `ListLLMProviders`
+   to explore). A provider now has **one or more deployments**, each with
+   its own secret/region/account and its own registered models. Only models
+   assigned to a deployment can be used by a proxy. Pricing comes from the
+   Model catalog (overridable by an admin) and feeds `CostLimit`.
+3. **LLM proxy project** — `LLMProxyGenerator` generates `LLMProxy`,
+   `LLMProviderDeployments` (provider, deployments, models, pricing,
+   capabilities), `LLMRouter`, plus `ExtractIdentity`, `Authenticate`,
+   `Authorize`, `Telemetry`, `Quota`, `Plan` and the
+   `FreeFlowPolicySequence`. `domain: ai-platform`. Name the deployments
+   and models in the prompt, otherwise every deployment with all its models
+   is included.
+
+**What disappeared:** the provider action policies (`Watsonx`, `OpenAI`,
+`OpenAIAzure`, `Gemini` and the `InvokeOpenai*` family) are removed from
+policy sequences, and `LLMProxy` no longer has `providers`/`providerType`/
+`selectedModels`: it lists `providerDeployments` (`$ref`) and
+`operations` (e.g. `createChatCompletion`, `createEmbedding`,
+`listModels`). The `LLMRouter` invokes them internally. Anthropic is now
+a native provider (`anthropicCreateMessage`, exact cache only); about
+ten others (Bedrock, Mistral, DeepSeek, Grok, Groq, Cohere, Kimi, Meta,
+Cerebras, Model Studio, custom) remain OpenAI-compatible.
+
+**`LLMRouter` points worth knowing before writing one by hand:**
+- `targets[].target` is `provider.deployment.providerModel`; provider and
+  deployment names may only contain lowercase letters, digits and hyphens.
+- A model group's `name` is what the caller sends as `model`. Without
+  `models`, each model is reachable under its own name.
+- `rules` and `adaptive` are mutually exclusive; with `rules`, the last
+  rule must be `default: true`. Conditions only know `prompt_tokens` and
+  `tool_count`.
+- `streaming` defaults to **`false`**, and ✅ `LLMProxyGenerator` writes
+  `streaming: false` explicitly: a client sending `stream: true` gets no
+  streamed response unless you set it to `true`. ✅ With `true`, the proxy
+  returns `text/event-stream` with incremental chunks and `[DONE]`;
+  non-streaming calls keep working.
+- `strategy` (load balancing) applies to chat and response requests only.
+
+**Upgrading a 12.1.1.3 project:** providers get a `dep-1` deployment
+automatically (if one is missing, `rollout restart deploy/idig-idig-standalone`),
+but **LLM proxy projects are not migrated**: run
+`interact-gateway-cli manage-projects migrate <dir> --backup <empty-dir>`,
+then `--preview`, then the migration itself, and republish. The command
+asks for a `y/n` confirmation and fails (`No confirmation was given`)
+when it can't read one, so an agent without a TTY can't run that last step:
+hand it to the user. The migration renames the quota to
+`llm-router-token-weighted` and removes `OperationSwitch`, `If`, `Set`,
+`Throw` and per-operation policy files.
+
+**TLS:** `LLMProxy.spec.tlsClientProfile` is required, and the 12.1.1.4
+TLS enforcement documented in "TLS Client Profile" above applies:
+IBM documents the same crash for LLM proxies (`HTTP 503 Connection
+error`, runtime `CrashLoopBackOff`, `no CA bundle`).
+
+**Failure behavior:** most LLM proxy policies **fail open** (an erroring
+policy is skipped and the request continues — so a broken PII redaction
+lets data through). `RateLimit`, `TokenLimit` and `CostLimit` fail
+closed. PII detection is configurable.
+
+❔ **`AddSemanticCache` (MCP server 0.0.1)** still says it applies to a
+"LLM Proxy action policy KIND document (Watsonx, OpenAI, OpenAIAzure or
+Gemini)", i.e. the 12.1.1.3 policies. Check what it does on a 12.1.1.4
+project before using it.
+
+### Notes from 12.1.1.3 (`InvokeOpenai*` policies)
+
+⚠️ **12.1.1.3 only: `providerUrl` must not include the version path segment.**
+✅ On 12.1.1.4 the opposite holds: `https://openrouter.ai/api/v1` works at
+runtime (the gateway does not append another `/v1`). Model discovery
+accepted both `…/api` and `…/api/v1`, so it does not catch a wrong URL —
+only a real call does. Set it to
 the OpenAI-compatible endpoint **without** the version path segment the
 policy appends automatically (`/v1/{endpoint}`). E.g. for a provider whose
 real API lives at `https://api.example.com/api/v1/chat/completions`, set
@@ -97,8 +310,16 @@ downstream trying to parse it as JSON — the resulting pod log error
 indication the URL itself is the problem. Show the resulting concatenated
 URL back to the user as a sanity check before writing the file.
 
-**The API key secret's required key is `openAiApiKey`, not
-`azureOpenAiApiKey`.** `apiKeySecretName`/`apiKeySecret` references a
+✅ (doc) **The API key secret's required key is `openAiApiKey`, not
+`azureOpenAiApiKey`** — now confirmed by IBM's 12.1.1.4 ESO page, which
+lists the data key per `apic.ibm.com/provider-type`: `watsonx` →
+`iamapikey`, `openai` and every OpenAI-compatible type (including
+`anthropic`) → `openAiApiKey`, `azure`/`azure-openai` →
+`azureOpenAiApiKey`, `gemini` → `geminiApiKey`. A hand-made or ESO secret
+also needs the labels `apic.ibm.com/secret-type: llm` and
+`apic.ibm.com/provider-type: <type>` to appear as an LLM secret. Secrets
+created through the UI or CLI get the right key automatically. Historical
+detail: `apiKeySecretName`/`apiKeySecret` references a
 pre-existing Kubernetes secret. The required key inside that secret is
 **`openAiApiKey`** for every OpenAI-compatible provider (custom included)
 — despite IBM's own CLI schema/doc pages for the OpenAI-family policies
@@ -111,9 +332,116 @@ over the doc on this specific point.
 
 ---
 
+## LLM proxy policies (12.1.1.4)
+
+✅ Verified end to end on 2026-12-24 on an OpenRouter proxy. Sequence used:
+`ExtractIdentity → Authenticate → Authorize → PIIRedaction → ResponseCache →
+LLMRouter`, with `Telemetry` in `monitoring`.
+
+### `ResponseCache`
+
+- Works (exact + semantic, with the built-in embedding service). It compiles
+  to an `agwCache` step. Place it after `Authorize` and after the request-side
+  PII policy, so that only redacted text is cached.
+- ⚠️ **The cache key ignores the requested `model`.** The same prompt sent to
+  three different models got the first model's cached answer, with HTTP 200 and
+  no indication. On a proxy exposing several tiers, a caller asking for the
+  strongest model can get a cheaper model's answer. Use one proxy per tier, or
+  restrict caching with `lookupCondition`/`storeCondition` (untested), or
+  disable the cache on multi-model proxies.
+- A response carries no cache header: a hit only shows as the same `id` and a
+  much lower latency. The cache is shared by every subscriber of the proxy.
+- Semantic threshold: at `0.95` (default), 0 of 4 paraphrases hit. At `0.90`,
+  5 of 5 hit, plus one **false positive**: "three drawbacks of X" got the
+  cached answer to "three benefits of X". Test any threshold with
+  near-opposite prompts.
+
+### `PIIRedaction`
+
+- ⚠️ The IBM doc and the schema bundled in the MCP server 0.0.1 differ:
+  `phase` `both`, `scope`, `streaming`, `rejectMessage`,
+  `customRules[].excludePatterns`, and the shape of `llmDetection`. The
+  doc variant (`phase: request`, `action: redact`, `builtinRules`,
+  `customRules`) was accepted and compiles to a `pii` step.
+- ✅ `email` and custom regexes (e.g. LLM API keys: `sk-…`, `sk-ant-…`,
+  `sk-or-v1-…`, `AIza…`) are redacted to `[REDACTED:<rule>]`.
+- ⚠️ **The built-in `phone` rule is US-centric.** It misses French numbers in
+  international format (`+33 6 12 34 56 78`) and flags any run of 10 digits
+  (order references, Unix timestamps). For European traffic, replace it with
+  country-specific custom regexes. Overlapping rules stack markers.
+- To check what the model really received, ask it to echo the prompt verbatim.
+  Use a non-reasoning model for this: a reasoning model can spend all of
+  `max_tokens` on thinking and return no `content`.
+- **LLM-based detection (`llmDetection`) is a weak control.** It only accepts a
+  chat model, not a NER classifier. The text being scanned can prompt-inject the
+  detector. Results are not deterministic. Proxy policies fail open. And every
+  request pays for an extra model call. Use deterministic rules as the
+  protection, with LLM detection in `detectOnly` at most.
+
+### `TokenLimit` from the plan quota
+
+- The generated `Quota` `llm-router-token-weighted` (`weightExpr:
+  $variable('aiGeneratedTokenCount')`) compiles to a `TokenLimit` named
+  `plan-quota-token-limit`.
+- It counts **total tokens** (input + output), despite the variable name.
+- It uses **fixed windows aligned on the clock** (e.g. the minute), checked
+  before the call and counted after it. A window can overshoot by one response
+  per concurrent call.
+- ⚠️ **The counter is global to the plan, not per subscriber**: one heavy
+  application gets every other subscriber 429s.
+- The 429 is plain text (`Token limit exceeded (plan-quota-token-limit): …`)
+  with `retry-after`. It is not an OpenAI-style JSON error, and there are no
+  `X-RateLimit-*` headers on successful responses.
+- ❌ **A per-consumer `TokenLimit` could not be made to work.** Every
+  `dynamicValue` tried returned **HTTP 500** on every call:
+  `$header('request','X-IBM-Client-Id')`, the same in lowercase, and
+  `$variable('agw_subscribed_escaped')`. The runtime log says `JSONata expression
+  (dynamicValue …) resulted in no match`. The expression is evaluated when tokens
+  are recorded, *after* the upstream call: the caller is billed and gets no
+  answer, and the whole proxy is blocked (fail closed). Don't publish a
+  `dynamicValue` on an LLM proxy without a canary call.
+
+---
+
+## Partners (agent gateway)
+
+✅ Tested on 2026-12-24 with `PartnerGenerator`: one partner, two agents,
+an OpenAI-compatible provider, and Keycloak JWT.
+- A partner fits an organisation, team or business domain. Agents are its
+  consumers. The endpoint path **includes `/v1`**
+  (`…/agent-gateway/<partner>/v1/chat/completions`), unlike an LLM proxy.
+  Without it the runtime returns a bare 404.
+- `partnerId`: the `PartnerGenerator` schema allows 1–16 lowercase letters or
+  digits, with no hyphen. The doc says up to 32 characters.
+- The generator only offers BYOK. A stored key needs a hand edit:
+  `credential.secret.secretName` / `secretKey`.
+- **Header identity mode (default) is a declaration, not authentication.**
+  A wrong partner ID gets 403. But any caller can claim any agent of the
+  partner (`Agentic-Caller-ID`), along with that agent's quotas. An unknown
+  agent falls back to the default agent.
+- ✅ **Per-agent quotas work.** ❌ **There is no partner-wide quota**: the broker
+  appends `-<agentId>` to every `RateLimit`/`TokenLimit`/`CostLimit` name
+  (`_qualifyLimitNames`), so all counters are per agent, contrary to the doc.
+- ❌ **`identityMode: token` can't be set from kind files.** The broker compiles
+  the partner to a single `agentDispatcher` step. Lab-only workaround: patch the
+  `API` CR by hand with `extractIdentity` (jwt, `Agentic-Token`) and
+  `authenticate` (jwt, a `JWTProvider` CR) steps, then `identityMode: token` plus
+  the undocumented `identityNamespace` on the dispatcher. Without that field
+  every call gets `401 a verified Agentic-Token is required`. Each republish
+  overwrites the patch. The agent ID comes from `azp` (else `sub`), so with
+  Keycloak client credentials, `agentId` must equal the `clientId`.
+- ❌ `interact-gateway-cli manage-projects delete` reports success on a partner
+  project and deletes nothing. Use the broker route instead:
+  `POST <serverUrl>/idig-broker/partner-delete` with the CLI bearer token and
+  `{"partner": {"$ref": "<ns>:<name>:<version>"}}`.
+
+---
+
 ## Publishing and subscribing to IDIG standalone
 
-**Possible tool-name drift: `PublishProjectToInteractGateway` vs
+✅ **The publish tool is `PublishProject`** (`zipFilePath`, `directory`,
+`publishToPortal`, `projectName`, `overwrite`) on the Interact Gateway MCP
+server 0.0.1. Historical note: **possible tool-name drift: `PublishProjectToInteractGateway` vs
 `PublishProject`.** The official skill text calls a tool named
 `PublishProjectToInteractGateway` on `interact-gateway-onprem-mcp-server`.
 In practice, the tool actually exposed by that MCP server has been
@@ -144,7 +472,9 @@ rollout health before testing or handing the endpoint to the user — watch
 for the scale-from-zero cold-start behavior that can make the very first
 request fail even on a fully healthy rollout.
 
-**Subscribing on IDIG standalone — skip the multi-catalog tools.** Do not
+⚠️ **Subscribing on IDIG standalone — skip the multi-catalog tools.** (The
+Interact Gateway MCP server 0.0.1 no longer exposes `CreateConsumerApp`,
+`ListCatalogs` or `ListConsumerOrgs` at all.) Do not
 call `CreateConsumerApp`, `ListCatalogs`, or `ListConsumerOrgs` on this
 path. These tools implement the multi-catalog IBM API Connect
 consumer-org model and do not work against an IDIG standalone instance —
@@ -155,7 +485,7 @@ which catalog name is passed (`sandbox`, `production`, or any other).
 auto-creates the consumer app (named `<asset-name>-app`) as part of the
 subscription call.
 
-**The publish-time creds file is a receipt, not credentials.** The file
+✅ **The publish-time creds file is a receipt, not credentials.** The file
 written by the publish call (`subscriptions/<product>-creds.json`) holds
 endpoint URLs only at that point — it does not contain usable credentials
 despite the filename. A published MCP server or API is not callable until
@@ -169,10 +499,19 @@ user whether they want to create a subscription now.
 | `mcpserver_version` | **Always pass explicitly**, read from the just-published asset's own `metadata.version` — never rely on the tool's default. If the version at subscribe time silently diverges from what was actually published (e.g. tool defaults to `1.0.0` but the project was `1.0`), the resulting credentials look completely valid — well-formed, no error at subscribe time — but every call fails later with a bare `HTTP 401` and an **empty** response body, giving no indication a version mismatch is the cause. |
 | `plan_name` | If omitted, the tool constructs a *guessed* plan name and reports success even if that guess doesn't match what the gateway actually enforces — observed to fail at *call* time with `"Security failure: No matching plans."`, not at subscribe time. After subscribing, if cluster access is available, confirm the real plan name directly off the live `Runtime` CR (`spec.mode.mcpServer.plans[].name`) rather than trusting the tool's success message. Re-subscribe with the confirmed name if it doesn't match. |
 
-Once subscribed, the same creds file is overwritten with the real
+✅ Once subscribed, the same creds file is overwritten with the real
 `client_id`/`client_secret` added. Republishing after this point (e.g. to
 flip `publishToPortal`) overwrites the file back to a receipt-only shape,
-requiring a fresh subscription.
+requiring a fresh subscription. Workaround when republishing a fix: pass
+another `directory` to `PublishProject` (e.g. `<workspace>/builds`) so the
+receipt lands elsewhere and the subscription credentials survive — the
+subscription itself stays valid across republishes.
+
+✅ Passing `mcpserver_version` and `plan_name` explicitly to
+`CreateSubscriptionForPublishedAsset` worked first time. On 12.1.1.4 the
+plan name is the name of the generated `Plan` asset (e.g.
+`tasks-mcp-plan-k0riz`), visible on the `IdigRuntime`
+(`spec.mode.mcpServer.plans[].name`).
 
 Before handing credentials to the user as done, do a lightweight
 verification call using them (a bare `initialize` or equivalent minimal
@@ -181,11 +520,24 @@ as proof the credentials work. If verification fails with "No matching
 plans" or an unexplained empty-body `401`, work through the version/
 plan-name checks above before reporting success.
 
+✅ **`interact-gateway-cli` login expires after a few hours.** `manage-projects
+publish` then prints `Error: Not logged in.` and publishes nothing. Check the
+publish output (`status: published`) before testing, otherwise you are testing
+the previous version.
+
+✅ **MCP server without a `Plan`: the auto-added "Default Plan" needs a subscription.**
+It adds a quota keyed on `$groupId()`. On an OAuth-secured server with no
+subscription, every tool call returns the tool error `JSONata expression
+(dynamicValue for limit quota-rate-limit) resulted in no match`. Add an explicit
+`Plan` with `qos.withQuota.unlimited: {}` (or a real quota).
+
 ---
 
 ## Generating MCP servers from an OpenAPI spec
 
-**Gateway-published tool names differ from the `operationId` in the
+⚠️ **Tool names are no longer rewritten on 12.1.1.4.** `tools/list` returns
+the source names (`listTasks`) and `tools/call` takes them. The paragraph
+below describes earlier versions. Historical note: **gateway-published tool names differ from the `operationId` in the
 YAML.** The gateway rewrites every MCP tool name at publish time —
 lowercased, truncated, with an appended hash suffix derived from the
 tool's origin (e.g. `findPetsByStatus` → `findpetsbysta-df10a3d5730282b2`).
@@ -202,7 +554,8 @@ Calling a tool by its `operationId` after publish fails with
 `{"code":-32002,"message":"Primitive '<name>' cannot be found."}` — an
 error that gives no hint about the rename.
 
-**`Invoke` field nesting on DataPower Nano Gateway.** Confirm with the
+✅ **`Invoke` field nesting on DataPower Nano Gateway.** (The generator
+produces the nested shape.) Confirm with the
 live schema, don't assume flat `spec` fields: `apic schema get Invoke
 --gateway lwgw` shows `url`/`urlType`/`tlsClientProfile`/`timeout`/
 `persistentConnections`/`decompressResponse`/`followRedirects`/
@@ -210,7 +563,23 @@ live schema, don't assume flat `spec` fields: `apic schema get Invoke
 directly under `spec.*` — a flat `spec.url` etc. fails `apic build` with
 `spec-required-properties: endpoint`.
 
-**Don't let a generated MCP server ship with no security by default.**
+✅ **What `RestToMCPGenerator` produces on 12.1.1.4:** `MCPTools`,
+`MCPServer`, `Invoke`, `Telemetry`, `FreeFlowPolicySequence`, `Quota`, a
+**`Plan`** (new), a copy of the spec as `<title>-spec.yml`, and — only with
+`generateEIAndAU: true` — `ExtractIdentity` + `Authenticate`
+(subscription). It does **not** generate `Authorize`: add it by hand for
+Pattern 1. Other points:
+- Pass `selectedOperations` as a JSON string (`{"/tasks":["get","post"]}`);
+  without it the tool waits for an interactive widget the agent's user may
+  not see.
+- The `Invoke` target is built from the spec's `servers[0].url`. If the spec
+  has no `servers`, add one before generating.
+- Don't leave your own copy of the source spec in the project folder next
+  to the generated `<title>-spec.yml`: `apic build` packages both.
+- The `Invoke` defaults to `tlsClientProfile: sample-tls-client-profile:1.0.0`
+  — see "TLS Client Profile" below.
+
+✅ **Don't let a generated MCP server ship with no security by default.**
 The core generated files (MCPTools, MCPServer, Telemetry,
 FreeFlowPolicySequence) give the generated MCP server **no authentication
 or authorization by default** — `FreeFlowPolicySequence.spec.main` will
@@ -236,6 +605,14 @@ step. See "MCP/LLM-proxy security patterns" below for ready-made recipes.
 ---
 
 ## OAuth2 / JWT security policies
+
+❔ **Not re-verified on 12.1.1.4**, except the `SetAuthorization` notes
+(✅ `spec.basic.secret`, bare secret name, `username`/`password` keys,
+`spec.message: request`, labels under `metadata`). On `apic` 12.1.23,
+`spec.basic.static.password` must be a `$(VARIABLE)` reference — a literal
+password no longer passes the schema. OAuth providers used by the native
+`TokenExchange` policy are `IdigOAuthProvider` CRs
+(`idig.datapower.ibm.com`), not `OAuthProvider`.
 
 **`audClaim` is required for MCP-facing OAuth2/JWT `Authenticate`.** It's
 the audience-validation control the MCP Authorization spec requires ("MCP
@@ -359,7 +736,8 @@ The `secret:` field's contract (not stated by the schema itself):
 
 Two `metadata` details easy to miss:
 - `version` must be a quoted string (`version: "1.0"`), not a bare
-  number.
+  number. ⚠️ The generator now emits `version: 1.0.0`, which YAML reads as
+  a string anyway; lint passes.
 - When a `labels` field is needed (e.g. `gatewayTypes`), nest it under
   `metadata.labels` for `SetAuthorization` specifically. A top-level
   `labels` reliably produces a lint error on `spec.basic` instead —
@@ -388,6 +766,21 @@ spec:
 ---
 
 ## Per-consumer rate limiting (MCP Server mode, DataPower Nano Gateway)
+
+❔ **Not re-verified on 12.1.1.4.** Note that the generated `Quota` is now
+attached to a generated `Plan` and compiles into each `MCPTool`'s assembly
+as a `rateLimit` named `quota-rate-limit`.
+
+⚠️ **12.1.1.4 documents a new `RateLimit` shape** (MCP servers, LLM
+proxies, partners): the limits are inline in `spec.limits[]` (`name`,
+`max`, `intervalLen`, `intervalUnit`, `dynamicValue` JSONata for
+per-client/agent counters, `exceedAction` `return429`|`return500`|`continue`),
+several windows per policy, no `RateLimitDef`. Names must match
+`^[a-z0-9-]+$` and must not start with `tokenLimit_` or `costLimit_`.
+`metadata.domain` is `mcp` for an MCP server, `ai-platform` for an LLM
+proxy. IBM confirms that for MCP servers a rejection is `HTTP 200` with
+`isError: true`. The `RateLimitDef` recipe below is the 12.1.1.3 shape;
+check `apic schema get RateLimit` before using either.
 
 `Quota` (`MCPServer.spec.quota`) is a single global limit shared by every
 caller — it can't express "50 calls/minute per subscriber." For
@@ -458,6 +851,9 @@ policy is schema-valid either way:
   correctly-configured policy right up until you test whether it actually
   blocks anything.
 
+For LLM proxies, token quotas and the failed per-consumer `TokenLimit`, see
+"LLM proxy policies (12.1.1.4)".
+
 Placement: after `Authorize`, before the backend `Invoke`. Testing note:
 a rejected call from either `Quota` or `RateLimit` comes back as `HTTP
 200` with `result.isError: true` in the JSON-RPC body — not as a
@@ -467,8 +863,14 @@ transport-level `429`. Check the response body, not the HTTP status code.
 
 ## LuaScript orchestration (DataPower Nano Gateway)
 
+⚠️ **OAuth2 token exchange (RFC 8693) is now native**: the `TokenExchange`
+policy (`apic` ≥ 12.1.23; `provider`, `audience`, `scope`, optional
+`cache`) backed by an `IdigOAuthProvider` with a `tokenExchange` section.
+Don't build it in Lua anymore. The orchestration shape below remains
+valid for other gaps (❔ not re-verified on 12.1.1.4).
+
 Reach for `LuaScript` when a capability has no native DataPower Nano
-Gateway policy yet (e.g. OAuth2 token exchange per RFC 8693) and needs to
+Gateway policy yet and needs to
 call an external HTTP endpoint, process the response, and fold the result
 back into the assembly. The reusable shape: one `LuaScript` policy, with
 the built-in policies needed declared as thin `actions`, and all real
@@ -539,13 +941,15 @@ Runtime API notes specific to `LuaScript`:
   `deserialize error: expected value at line 1 column 1`.
 - The Runtime's default log level is `error`-only, so `console.info(...)`
   tracing is silently dropped. Use `console.error(...)` for temporary
-  diagnostic tracing, and remove it once done.
+  diagnostic tracing, and remove it once done. ⚠️ MCP servers now run on
+  an `IdigRuntime` whose default is `logLevel.all: info`; check
+  `spec.logLevel` on the live CR.
 
 ---
 
 ## MCP / LLM-proxy security patterns — end-to-end recipes
 
-Four confirmed-working patterns for securing an MCP server or LLM/API
+Five confirmed-working patterns (1, 2, 3, 3b, 4) for securing an MCP server or LLM/API
 proxy published to IDIG standalone: the exact ordered list of kind files,
 wired in the order the assembly actually executes them, plus the one or
 two facts about that pattern that aren't discoverable from a schema
@@ -559,6 +963,14 @@ before considering the work done — a clean publish confirms the YAML is
 well-formed, not that the security behavior is correct.
 
 ### Pattern 1 — Subscription-secured MCP server
+
+✅ **Re-verified end to end on 12.1.1.4** (no credentials → 401, wrong
+secret → 401, subscription → 200; backend reached with Basic auth from a
+`kubernetes.io/basic-auth` secret). Generate with
+`RestToMCPGenerator(generateEIAndAU: true)`, then add `Authorize`
+(subscription) and `SetAuthorization` by hand, and wire them into the
+`FreeFlowPolicySequence` before `Invoke`. The generated `ExtractIdentity`,
+`Authenticate` and your `Authorize` carry `spec.namespace: client`.
 
 The simplest pattern: caller identity is a subscription `client_id`/
 `client_secret` pair, issued by IDIG itself when a consumer subscribes to
@@ -587,14 +999,19 @@ Plus the standard `MCPTools`, `MCPServer`, `Quota`, `Telemetry`,
 `FreeFlowPolicySequence` files.
 
 Non-obvious facts:
-- The plan a subscription is checked against is auto-generated by IDIG at
-  publish time — its real name (`<server-name>-default-plan`) is *not*
-  what `CreateSubscriptionForPublishedAsset` guesses by default if
-  `plan_name` is omitted (see "Publishing and subscribing" above).
+- ⚠️ On 12.1.1.4 the plan is the generated `Plan` asset and its name is
+  that asset's name (e.g. `tasks-mcp-plan-k0riz`). On earlier versions it
+  was auto-generated at publish time as `<server-name>-default-plan`, which
+  `CreateSubscriptionForPublishedAsset` did not guess correctly when
+  `plan_name` was omitted. Either way, pass `plan_name` explicitly.
 - The credentials returned at publish time are a receipt (endpoint URLs
   only) — real `client_id`/`client_secret` only exist after subscribing.
 
 ### Pattern 2 — OAuth2-secured MCP server, audience + per-tool scopes
+
+❔ **Not re-verified on 12.1.1.4.** Tools are no longer renamed, and what
+`$telemetry('mcp_tool_name')` returns has not been re-checked: confirm it
+with a diagnostic `Throw` before writing the `Switch` condition.
 
 Caller identity is an OAuth2 bearer token, validated via remote
 introspection against an identity provider. Adds audience validation and
@@ -628,6 +1045,12 @@ Non-obvious facts: see "OAuth2 / JWT security policies" above for
 `requiredScopes` behavior — all directly relevant here.
 
 ### Pattern 3 — OAuth2-secured MCP server with RFC 8693 delegated token exchange
+
+⚠️ **Superseded on 12.1.1.4 / `apic` 12.1.23** by the native `TokenExchange`
+policy + `IdigOAuthProvider` (`spec.tokenExchange.tokenEndpoint`,
+`spec.tokenExchange.actorCredential`): see Pattern 3b. The `LuaScript` recipe below is kept
+for older gateways; the `oauth2-token-exchange` skill has not been
+rewritten yet.
 
 Builds on Pattern 2. The caller authenticates as *itself* (e.g. an
 upstream agentic layer's own service identity) and gets a token scoped
@@ -670,7 +1093,78 @@ Non-obvious facts:
 - This pattern currently fills a gap where no native DataPower Nano
   Gateway policy exists yet for OAuth2 token exchange.
 
+### Pattern 3b — OAuth2-secured MCP server with native `TokenExchange` (12.1.1.4)
+
+✅ Verified end to end on 2026-12-24 with Keycloak (standard token exchange v2).
+The backend is an OAuth resource server that expects `aud=<backend-client>`.
+
+Assembly, in execution order:
+```
+1. ExtractIdentity (oauth2, header Authorization)
+2. Authenticate (oauth2, providers: [<logical provider name>], audClaim: [<caller audience>])
+3. TokenExchange (provider, audience: <backend-client>, scope: [...], cache: true)
+4. Set Authorization = $header('request', 'Authorization')   — required, see below
+5. Invoke (tlsClientProfile)
+```
+Plus an explicit `Plan` (`qos.withQuota.unlimited: {}` or a real quota), because
+the auto-added Default Plan fails without a subscription (see "Publishing").
+
+Non-obvious facts:
+- **No CLI or MCP tool creates the `IdigOAuthProvider`.** Use the broker route
+  `POST <serverUrl>/idig-broker/oauth-provider-create` with the CLI bearer token
+  (`{"oauth_provider": {name, provider_type: "third_party", gateway_version: "12000",
+  third_party_config: {…, introspection_endpoint, basic_auth,
+  token_exchange_endpoint{…, basic_auth}, third_party_config_12000{…}}}}`).
+  ⚠️ The response echoes the client secrets in clear text, so don't print it.
+  The kind files reference the logical name, which publish resolves to the CR
+  name (`<name-prefix>-<hash>`).
+- ⚠️ **Check the TLS profile name on the created CR.** `sample-tls-client-profile:1.0.0`
+  was translated to a non-existent `sample-tls-cl-<hash>`. The provider says
+  `Ready`, but the MCP runtime stays `DependencyNotReady` (`TlsClientProfile not
+  found`) and every call gets a bare 500. Patch both `tlsClientProfile` fields of
+  the `IdigOAuthProvider` to the real CR name (`oc get tlscp -n <ns>`).
+- **Keycloak introspection returns `active=false` when the introspecting client
+  is not in the token's audience.** Use a client that is in the audience (here
+  the caller client) for the provider's introspection credentials. After changing
+  that secret, restart the runtime: running pods keep the old secret.
+- ⚠️ **The exchanged token is not forwarded by the MCP `Invoke`**, contrary to the
+  doc: the backend gets "Missing bearer token". The workaround is a `Set` right
+  after `TokenExchange` that rewrites the header with its own current value:
+  ```yaml
+  spec:
+    messageHeader: {action: set, headerName: Authorization, messageName: request,
+                    value: "$header('request', 'Authorization')"}
+    valueType: jsonata
+  ```
+- Keycloak v2 requires the STS client to be in the subject token's audience. The
+  caller must request an audience scope for the broker, otherwise it gets a tool
+  error "token exchange rejected by STS" (Keycloak 403). That refusal comes back
+  inside HTTP 200, not as the documented 403.
+- `audience` must be the Keycloak client ID. A non-https audience is accepted,
+  although the doc says it is rejected. An https audience gets
+  `invalid_client: Audience not found`.
+- ⚠️ **Scope escalation by design.** The policy always requests its configured
+  `scope` list and never narrows it to the subject token's scopes. A caller with
+  `tasks:read` gets an exchanged token with `tasks:read tasks:write` (verified).
+  RFC 8693 leaves this decision to the STS, and Keycloak's default allows it. That
+  is a permissive default rather than a non-conformity: Keycloak can restrict
+  it with a client scope bound to a role (Scope tab) or with client policies.
+  On the gateway side, use one `TokenExchange` per scope tier behind a `Switch`
+  on the tool name, each preceded by an `Authorize` that checks the incoming scope.
+- Sound: standard RFC 8693 grant, STS client authenticated with Basic, subject
+  validated first, fail closed (the original token is never forwarded on a
+  refusal), cache keyed on token + audience + scopes and bounded by `exp`.
+  Gaps: no `resource` parameter, only access tokens as subject, no
+  `requested_token_type`.
+
 ### Pattern 4 — LLM/API provider proxy (OpenAI-compatible)
+
+⚠️ **Obsolete on 12.1.1.4.** ✅ `LLMProxyGenerator` now produces
+`ExtractIdentity` → `Authenticate` → `Authorize` → `LLMRouter`, already
+subscription-secured (re-verified end to end with OpenRouter); there is
+no `OperationSwitch` and no `InvokeOpenai*` policy anymore. Follow the
+working recipe in "LLM provider configuration". The recipe below is the 12.1.1.3 shape;
+12.1.1.3 projects must be migrated before being republished.
 
 Not an MCP server — an `apiRouter`-mode API proxying calls to an
 OpenAI-compatible LLM backend (OpenAI itself, or a compatible third-party

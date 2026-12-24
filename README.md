@@ -39,8 +39,14 @@ proxies and their policies. This extension goes further:
 
 **➡ [Download Flow Pilot from IBM](https://www.ibm.com/resources/mrs/assets/DownloadList?source=WebMtds_FlowPilot&lang=en_US)**
 
-These skills refer to IBM's skills by name (`asset-manager`, `publish-project`,
-`rest-to-mcp-generator`…) and to some of their files. Install them in the **same skills folder**.
+These skills refer to IBM's skills by name (`asset-manager`, `build-project`, `lint-project`…)
+and to the tools of IBM's Interact Gateway MCP server (`RestToMCPGenerator`, `PublishProject`,
+`CreateSubscriptionForPublishedAsset`…). Install them in the **same skills folder**, and configure
+the MCP server shipped in the Flow Pilot package (`mcp-servers/interact-gateway-onprem`).
+
+Last revalidated on IDIG 12.1.1.4 / NanoGatewayCluster 12.1.1.5 with `apic` 12.1.23
+(2026-12-24): see the markers in `idig-field-notes/NOTES.md`. `oauth2-token-exchange` still
+describes the `LuaScript` approach; on IDIG 12.1.1.4 use the native `TokenExchange` policy.
 
 ### Also needed
 
@@ -85,14 +91,16 @@ section of `idig-field-notes/NOTES.md`.
 | Section of `NOTES.md` | About |
 |---|---|
 | `apic` CLI | Two `apic` binaries shadowing each other on the PATH. A lint error that is a false positive. |
-| TLS Client Profile | A default that fails at publish if the profile does not exist on the gateway. |
-| LLM provider configuration | The provider URL must not include the version segment. The API key secret uses a different key name than the IBM documentation says. |
-| Publishing and subscribing to IDIG standalone | Publish parameters, which subscription calls work on a standalone gateway, and why a publish alone is not enough to call the server. |
+| TLS Client Profile | The default profile can lack a CA: every runtime using it crash-loops (12.1.1.4 enforces server certificate checks). |
+| LLM provider configuration | A working 12.1.1.4 recipe (LLM secret → provider → `LLMProxy` + `LLMRouter`, subscription-secured), declarative prices and timeouts, workarounds for an MCP tool bug with `custom` providers and for `apic` not knowing the new LLM kinds, `LLMRouter` pitfalls, migrating 12.1.1.3 projects. The native Anthropic provider: current models refused by the runtime, streaming downgraded. |
+| LLM proxy policies | `ResponseCache` (mixes models, semantic threshold pitfalls), `PIIRedaction` (schema drift, US-centric phone rule, why LLM detection is weak), the plan `TokenLimit` (one counter per plan) and the failed per-consumer `TokenLimit`. |
+| Partners | Header identity is only a declaration, per-agent quotas work but there is no partner-wide quota, JWT identity only through a hand patch, deleting a partner. |
+| Publishing and subscribing to IDIG standalone | Publish parameters, which subscription calls work on a standalone gateway, why a publish alone is not enough to call the server, CLI login expiry, the Default Plan that breaks OAuth without a subscription. |
 | Generating MCP servers from an OpenAPI spec | What the generator produces, and what to check. |
 | OAuth2 / JWT security policies | Field rules for the authentication and authorization policies. |
-| Per-consumer rate limiting | Values that are schema-valid but crash the pod if wrong. |
+| Per-consumer rate limiting | Values that are schema-valid but crash the pod if wrong; the new inline `RateLimit` shape of 12.1.1.4. |
 | LuaScript orchestration | Lua runtime pitfalls. |
-| MCP / LLM-proxy security patterns | Four end-to-end recipes, confirmed working. |
+| MCP / LLM-proxy security patterns | End-to-end recipes. Pattern 1 re-verified on 12.1.1.4; Pattern 3b is the native `TokenExchange` recipe (verified with Keycloak, with its workarounds and the scope-escalation caveat), superseding the `LuaScript` Pattern 3; Pattern 4 is the 12.1.1.3 LLM proxy shape (the 12.1.1.4 recipe is under LLM provider configuration). |
 
 ### Files in `idig-diagnostics`
 
@@ -102,7 +110,7 @@ section of `idig-field-notes/NOTES.md`.
 | `references/idig-architecture.md` | What runs on the cluster: custom resources, scale-from-zero, plans, tool renaming. |
 | `references/routing-and-jsonata.md` | Why a request was routed a certain way, and how to see what a JSONata expression returns. |
 | `references/analytics-traces.md` | Reading the analytics trace to see which policy rejected a call. |
-| `references/smoke-tests.md` | The post-publish test checklist. A denial often comes back as HTTP 200. |
+| `references/smoke-tests.md` | The post-publish test checklists, for MCP servers and for LLM proxies. On MCP, a denial often comes back as HTTP 200. |
 | `references/troubleshooting-signatures.md` | Known error messages, with cause and fix. |
 | `references/reading-secrets-safely.md` | Using a secret's value without ever printing it. |
 | `scripts/mcp_client.py` | A ready-made MCP test client: both authentication models, session handling, cold-start retry. |

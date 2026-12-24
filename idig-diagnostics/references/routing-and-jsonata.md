@@ -27,14 +27,19 @@ and runs fine, it just never routes correctly.
 ```jsonata
 $telemetry('mcp_tool_name')
 ```
-This reads the gateway-assigned tool name (e.g.
-`listtasks-<hash>` — see `idig-architecture.md` for why this
-differs from the source `operationId`) directly from the current
-OpenTelemetry span's attributes. It's populated at the point `Switch`
+This reads the tool name directly from the current OpenTelemetry span's
+attributes. On earlier versions it returned the gateway-assigned name
+(e.g. `listtasks-<hash>`). On 12.1.1.4 tools keep their source name in
+`tools/list`, but what `$telemetry('mcp_tool_name')` returns there has
+**not** been re-verified — dump it with the diagnostic `Throw` below
+before writing conditions against it. It's populated at the point `Switch`
 runs and is gateway-authoritative, independent of JSON-RPC body shape.
 
-Worked example — routing write-tools to a stricter `Authorize`, everything
-else to a default one:
+Worked example (written for the hashed names of earlier versions) —
+routing write-tools to a stricter `Authorize`, everything else to a
+default one. A case-insensitive match
+(`$contains($lowercase($telemetry('mcp_tool_name')), 'createtask')`) works
+with either naming:
 ```yaml
 spec:
   cases:
@@ -120,6 +125,12 @@ you notice every `tools/call` fails identically regardless of tool. See
 the full signature and fix in `troubleshooting-signatures.md`.
 
 ## `$pathAndQuery()` carries the operation path, not query-type tool arguments
+
+> **Earlier versions only.** On 12.1.1.4 the compiled `MCPTool` assembly
+> adds query-type arguments to the request itself before `Invoke`
+> (`transform.messageUriQuery`), so `'https://host' & $pathAndQuery()`
+> reaches the backend with the query string. Confirmed live with
+> `pageSize` and `status`.
 
 For an MCP tool built from a GET operation with query parameters (e.g. a
 `listTasks`-style operation with `assignee`, `status`, `pageSize`,

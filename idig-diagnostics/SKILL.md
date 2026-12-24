@@ -1,15 +1,23 @@
 ---
 name: idig-diagnostics
-description: Diagnose IBM DataPower Interact Gateway (IDIG) deployments after publish — MCP servers and LLM proxies alike. Use this skill whenever a just-published or just-republished IDIG asset needs to be confirmed healthy before testing, when a live call is failing or being routed unexpectedly, when a policy crash-loops a pod, or when you need to understand IDIG's own cluster-side behavior (Runtime/API/MCPTool custom resources, scale-from-zero, assembly compilation, analytics). Triggers on phrases like "check if the deployment is ready", "why is this call failing", "diagnose this MCP server", "the pod is crash-looping", "check the rollout", "read the logs for this Runtime", "why was this request routed here", "check the analytics trace for this call". Requires direct `oc`/`kubectl` access to the OpenShift/Kubernetes cluster hosting IDIG — this skill cannot function through MCP tools alone, unlike every other skill in this collection.
+description: Diagnose IBM DataPower Interact Gateway (IDIG) deployments after publish — MCP servers and LLM proxies alike. Use this skill whenever a just-published or just-republished IDIG asset needs to be confirmed healthy before testing, when a live call is failing or being routed unexpectedly, when a policy crash-loops a pod, or when you need to understand IDIG's own cluster-side behavior (IdigRuntime/MCPTool/Gateway custom resources, scale-from-zero, assembly compilation, analytics). Triggers on phrases like "check if the deployment is ready", "why is this call failing", "diagnose this MCP server", "the pod is crash-looping", "check the rollout", "read the logs for this runtime", "why was this request routed here", "check the analytics trace for this call". Requires direct `oc`/`kubectl` access to the OpenShift/Kubernetes cluster hosting IDIG — this skill cannot function through MCP tools alone, unlike every other skill in this collection.
 ---
 
 # IDIG Diagnostics
+
+> **Revalidated** on IDIG 12.1.1.4 (console) / NanoGatewayCluster 12.1.1.5,
+> OpenShift, 2026-12-24. Key changes from earlier versions: MCP servers run
+> on an **`IdigRuntime`** (`irt`), not a `Runtime`; traffic enters through a
+> Gateway API `Gateway` that must be programmed; tools keep their source
+> names; query parameters are passed through.
 
 Post-publish verification and live troubleshooting for anything running on
 IBM DataPower Interact Gateway (IDIG) — MCP servers and LLM/API proxies
 alike. This is the only skill in this collection that requires direct
 `oc`/`kubectl` access to the cluster hosting IDIG; every other skill works
-through `apic`/MCP tools alone.
+through `apic`/MCP tools alone. Without cluster access, the Interact
+Gateway MCP server's `GetAIInventory` (status and diagnostics per asset)
+is the best available signal.
 
 > **Hard requirement:** confirm `oc whoami` (or `kubectl` equivalent)
 > succeeds against the right context before starting. If cluster access
@@ -62,15 +70,16 @@ serving old code returns normal `200`s, giving zero indication anything is
 wrong. Load [`references/rollout-health.md`](references/rollout-health.md)
 and follow it — in short:
 
-1. Find the `Runtime` CR for the asset (`oc get rt -n <namespace>`,
-   matched by name/hash from the publish response or by
-   `metadata.labels."apic.ibm.com/mcp-server-name"` /
-   `"apic.ibm.com/api-name"`).
-2. Poll `status.deployment` until `readyReplicas == replicas` and
-   `unavailableReplicas` is absent/`0`. If a new ReplicaSet's pod isn't
-   `Ready` yet while an old one is still `Running`, assume traffic is
-   still being served by the **old** code.
-3. Only once fully converged, treat any test result as evidence about the
+1. Once per cluster, check the entry layer: the `Gateway` `idig-nanogw`
+   must be `PROGRAMMED True` and the Service `idig-nanogw-nanogw-svc` must
+   exist. Otherwise every call is cut at the TLS layer.
+2. Find the `IdigRuntime` for the MCP server
+   (`oc get irt -n <namespace> -l apic.ibm.com/mcp-server-name=<name>`).
+3. Wait for `Ready=True`, a pod `1/1 Running`, and `status.hash` equal to
+   the Deployment's `config-hash` annotation. If a new pod isn't `Ready`
+   yet while an old one is still `Running`, assume traffic is still being
+   served by the **old** code.
+4. Only once fully converged, treat any test result as evidence about the
    newly published behavior.
 
 Don't skip this even for a "quick check" — it's the fastest way to burn an
@@ -80,18 +89,19 @@ entire debugging session chasing a bug that isn't there.
 
 ## Step 1 — Identify what you're diagnosing
 
-| You have | Find the Runtime with |
+| You have | Find the runtime with |
 |---|---|
-| A gateway endpoint URL | The subdomain segment matches `spec.mode.mcpServer.routing.subdomain` (MCP) or `spec.mode.apiRouter.routing.subdomain` (API/LLM proxy) |
-| A project/product name | `oc get rt -n <namespace> -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.labels}{"\n"}{end}'`, then grep for the name in the labels |
-| A `client_id` that's failing | Not visible on the `Runtime` directly — check the plan/subscription first (see [`references/idig-architecture.md`](references/idig-architecture.md#plans-and-subscriptions)) |
+| A gateway endpoint URL | The subdomain segment matches `spec.mode.mcpServer.routing.subdomain` on the `IdigRuntime` (MCP) or `spec.mode.apiRouter.routing.subdomain` (API/LLM proxy) |
+| An MCP server name | `oc get irt -n <namespace> -l apic.ibm.com/mcp-server-name=<name>` |
+| A `client_id` that's failing | Not visible on the `IdigRuntime` directly — check the plan/subscription first (see [`references/idig-architecture.md`](references/idig-architecture.md#plans-and-subscriptions)) |
 
 Determine the asset's **mode** — it changes which policies are even valid
 and how routing works:
 
-- **MCP Server mode** (`spec.mode.mcpServer`) — tools are separate
-  `MCPTool` CRs, each with its own compiled assembly (visible via
-  `oc get mcptools -n <namespace>`, not on the `Runtime` itself). Routing
+- **MCP Server mode** (`spec.mode.mcpServer`, on an `IdigRuntime`) — tools
+  are separate `MCPTool` CRs, each with its own compiled per-tool assembly
+  (`oc get mcptools -n <namespace>`); the server-level part
+  (`ExtractIdentity`, `Authenticate`) sits on the `IdigRuntime`. Routing
   by tool identity must use `$telemetry('mcp_tool_name')`, never
   `$body('request')` — see
   [`references/routing-and-jsonata.md`](references/routing-and-jsonata.md).
@@ -99,7 +109,10 @@ and how routing works:
   fails with `"Operation Switch can only be configured while in Api
   gateway mode"`).
 - **API Router / apiRouter mode** (`spec.mode.apiRouter`) — the classic
-  REST/LLM-proxy shape. Routing is via `OperationSwitch` on `verbPath`
+  REST/LLM-proxy shape *(12.1.1.3; ✅ on 12.1.1.4 an LLM proxy is an `IdigRuntime` in
+  `apiRouter` mode, routed internally by an `LLMRouter` policy — no
+  `OperationSwitch` or `InvokeOpenai*` policies; find it with
+  `oc get irt -l apic.ibm.com/product-name=<proxy>`)*. Routing is via `OperationSwitch` on `verbPath`
   (path + HTTP verb), and the compiled assembly lives directly on the
   `API` CR (`oc get api -n <namespace>`).
 
@@ -115,20 +128,21 @@ expect — always check the compiled version when a live call doesn't behave
 as the source YAML suggests.
 
 ```bash
+# MCP mode — server-level assembly, plans, routing
+oc get irt <irt-name> -n <namespace> -o yaml
+
 # MCP mode — per-tool compiled assembly
-oc get mcptools <tool-name> -n <namespace> -o yaml
+oc get mcptools <tool-cr-name> -n <namespace> -o yaml
 
 # apiRouter mode — whole-API compiled assembly
 oc get api <api-name> -n <namespace> -o yaml
 ```
 
 Things only visible here, not in your source kind files:
-- The gateway-assigned tool name (e.g. `listtasks-<hash>`, not
-  the source `operationId`) — see
-  [`references/idig-architecture.md`](references/idig-architecture.md#tool-name-rewriting)
-- The real, enforced plan name (`spec.mode.mcpServer.plans[].name`) — the
-  subscription tool can report a *guessed* plan name that's wrong; this is
-  the only place to confirm the real one
+- The real, enforced plan name (`spec.mode.mcpServer.plans[].name` on the
+  `IdigRuntime`) — on 12.1.1.4 it is the generated `Plan` asset's name
+- The real TLS client profile CR behind a published profile name (e.g.
+  `sample-tls-client-profile:1.0.0` → `sample-tls-cl-<hash>`)
 - `status.dependencies` — which secrets, TLS profiles, OAuth providers,
   rate-limit aliases this asset actually resolved, and whether resolution
   succeeded
@@ -140,8 +154,8 @@ Things only visible here, not in your source kind files:
 ## Step 3 — If a pod is crash-looping, read its logs
 
 ```bash
-oc get pods -n <namespace> | grep <runtime-name>
-oc logs <pod-name> -n <namespace> --tail=50
+oc get pods -n <namespace> | grep <irt-name>
+oc logs <pod-name> -n <namespace> --previous --tail=50
 ```
 
 A crash-looping pod means the **compiled assembly itself is invalid at
@@ -150,15 +164,16 @@ causes and their exact log signatures are catalogued in
 [`references/troubleshooting-signatures.md`](references/troubleshooting-signatures.md) —
 check there before treating an error as novel. Two easy traps:
 
+- **A crash at startup that names a TLS client profile** (`no CA bundle at
+  .../ca.crt`) means the profile referenced by an `Invoke` has no CA — see
+  `troubleshooting-signatures.md`.
 - **`AssemblyContext is missing GTID`** is a benign `ERROR`-level line seen
-  around `LuaScript`'s `context:run_action("invoke-...")` calls in this
-  environment. It does not correlate with actual failure — don't chase it;
-  check the target message's real HTTP status/body instead.
-- The Runtime's default log level is `error`-only
-  (`Runtime.spec.logLevel: {all: error}`). If you added temporary
-  `console.info(...)` tracing to a `LuaScript` policy for debugging, it
-  will not appear in `oc logs` — use `console.error(...)` instead (and
-  remove it once done).
+  around `LuaScript`'s `context:run_action("invoke-...")` calls. It does not
+  correlate with actual failure — don't chase it.
+- Log level: `IdigRuntime` defaults to `logLevel.all: info` on 12.1.1.4.
+  The older `Runtime` defaulted to `error` only, which silently dropped
+  `console.info(...)` from a `LuaScript`. Check `spec.logLevel` before
+  relying on `console.info`.
 
 ---
 
@@ -202,8 +217,8 @@ test code in [`references/smoke-tests.md`](references/smoke-tests.md):
 1. No credentials → expect rejection
 2. Valid credentials → expect success + (for MCP) a `Mcp-Session-Id`
    response header
-3. `tools/list` (MCP) → confirm tool count and capture gateway-assigned
-   names
+3. `tools/list` (MCP) → confirm tool count and the callable names (on
+   12.1.1.4, the source names)
 4. Per scope/permission tier: one call that should succeed, one that
    should be denied, using a credential scoped to *only* that tier
 5. Rate limiting — **only if the user explicitly asked to verify it**, not
@@ -218,11 +233,11 @@ test code in [`references/smoke-tests.md`](references/smoke-tests.md):
 ## Reference files
 
 - [`references/idig-architecture.md`](references/idig-architecture.md) —
-  how IDIG actually works under the hood: custom resources, scale-from-
-  zero, plans/subscriptions, tool-name rewriting, known MCP-tool gaps in
-  what's introspectable without cluster access
+  how IDIG actually works under the hood: `IdigRuntime`/`MCPTool`/`Gateway`
+  CRs, split assembly, scale-from-zero, plans/subscriptions, tool names,
+  what's available without cluster access
 - [`references/rollout-health.md`](references/rollout-health.md) — Step 0
-  in full, with exact `oc` commands and what "converged" looks like
+  in full: entry-layer check, `IdigRuntime` convergence, scale-from-zero
 - [`references/routing-and-jsonata.md`](references/routing-and-jsonata.md) —
   how to trace and debug assembly-level routing decisions (`Switch`,
   `OperationSwitch`), the `$telemetry('mcp_tool_name')` vs
@@ -233,7 +248,9 @@ test code in [`references/smoke-tests.md`](references/smoke-tests.md):
   exactly which policy handled or rejected a specific transaction
 - [`references/smoke-tests.md`](references/smoke-tests.md) — the full
   post-publish smoke-test checklist with copy-adapt test code, including
-  the `isError`-not-HTTP-status rate-limit signature
+  the `isError`-not-HTTP-status rate-limit signature, and a separate
+  checklist for LLM proxies (one call per model, streaming, cache mixing
+  models, PII, the global plan token quota)
 - [`scripts/mcp_client.py`](scripts/mcp_client.py) — reusable MCP client
   (session lifecycle, both auth models, SSE parsing, cold-start-aware
   retry on `initialize`) — use this directly instead of rewriting an MCP
@@ -243,5 +260,8 @@ test code in [`references/smoke-tests.md`](references/smoke-tests.md):
   how to inspect or extract a Kubernetes secret's value (e.g. for a
   negative-auth test) without ever printing it to the terminal
 - [`references/troubleshooting-signatures.md`](references/troubleshooting-signatures.md) —
-  catalogue of known error signatures (crash-loop messages, cold-start TLS
-  resets, empty-body 401s, etc.) mapped to root cause and fix
+  catalogue of known error signatures (crash-loop messages, TLS profile
+  without CA, `Gateway` never programmed, empty-body 401s, Anthropic
+  `Unsupported model`, `TokenLimit`/`dynamicValue` 500s, `TokenExchange`
+  token not forwarded, Keycloak introspection, etc.) mapped to
+  root cause and fix
